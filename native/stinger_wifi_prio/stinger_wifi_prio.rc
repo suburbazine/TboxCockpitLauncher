@@ -1,0 +1,5 @@
+service stinger_wifi_prio /system/bin/stinger_wifi_prio.sh
+    class late_start
+    user root
+    group root wifi inet
+    seclabel u:r:init:s0

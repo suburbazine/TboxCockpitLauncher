@@ -1,0 +1,5 @@
+service stinger_touchfix /system/bin/stinger_touchfix
+    class late_start
+    user root
+    group root input uhid
+    seclabel u:r:init:s0

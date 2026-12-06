@@ -1,0 +1,17 @@
+# Stinger Dual-Channel CarPlay AltAudio (Navigation streamType=101 concurrent with Media streamType=100)
+on post-fs
+    exec u:r:init:s0 -- /system/bin/sh /system/bin/stinger_alt_audio_bind.sh
+
+on property:sys.boot_completed=1
+    start stinger_nav_capture
+
+# Registers Android 15 AudioPolicy for USAGE_ASSISTANCE_NAVIGATION_GUIDANCE (12) in zero-startRecording
+# HAL-tap mode so PCM flows directly from audio.r_submix.default.so out_write() -> @stinger_nav_alt
+# without ever triggering SudingMediaFocusControl's Voice-channel hijack.
+service stinger_nav_capture /system/bin/app_process /system/etc/stinger_alt_audio com.xtremission.stinger.navaudio.NavAudioBridgeMain
+    class late_start
+    user system
+    group audio inet
+    setenv CLASSPATH /system/etc/stinger_alt_audio/stinger_nav_capture.dex
+    seclabel u:r:init:s0
+    disabled

@@ -1,0 +1,26 @@
+# Build outputs
+build/
+native/*/build/
+*.apk
+*.dex
+*.so
+*.o
+*.exe
+*.class
+
+# Signing keystores (never commit private keys)
+*.jks
+*.keystore
+*.p12
+
+# Local custom startup video (select on-device or pass -BootMedia to build.ps1)
+res/raw/boot_loading.mp4
+
+# Stock device backup dumps
+native/stinger_audio_hq/backup/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+*.iml

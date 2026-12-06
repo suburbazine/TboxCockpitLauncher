@@ -1,0 +1,9 @@
+# Stinger Audio HQ + AV Sync: resampler, flat stereo ACDB, and live AV-sync HAL proxy
+on post-fs
+    setprop af.resampler.quality 7
+    setprop audio.deep_buffer.media false
+    setprop audio.offload.video false
+    exec u:r:init:s0 -- /system/bin/sh /system/bin/stinger_audio_bind.sh
+
+on post-fs-data
+    exec u:r:init:s0 -- /system/bin/sh -c "if [ ! -f /data/local/tmp/stinger_avsync_ms ]; then echo 0 > /data/local/tmp/stinger_avsync_ms; fi; chmod 0666 /data/local/tmp/stinger_avsync_ms"

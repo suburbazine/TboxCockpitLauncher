@@ -1,0 +1,5 @@
+# Stops Carlinkit's forced serial console (/dev/ttyMSM0) before system_server starts
+# so Android 15 does not display the persistent "Serial console enabled — Performance
+# is impacted. To disable, check bootloader." notification.
+on post-fs
+    stop console

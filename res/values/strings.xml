@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cockpit HUD</string>
+    <string name="av_sync_label">AV Sync</string>
+    <string name="accessibility_service_label">Cockpit HUD System Controls</string>
+</resources>

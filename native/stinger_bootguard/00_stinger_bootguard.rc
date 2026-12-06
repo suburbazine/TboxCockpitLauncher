@@ -1,0 +1,25 @@
+# Stinger BootGuard — 3-strike boot-failure auto-recovery + ADB rescue pause
+# Named 00_stinger_bootguard.rc so it runs BEFORE stinger_audio_hq.rc on post-fs!
+
+on post-fs
+    exec u:r:init:s0 -- /system/bin/sh /system/bin/stinger_bootguard.sh preboot
+
+on boot && property:stinger.rescue=1
+    start stinger_rescue_pause
+
+on property:sys.boot_completed=1
+    start stinger_bootguard_ok
+
+service stinger_rescue_pause /system/bin/sh /system/bin/stinger_bootguard.sh rescue
+    user root
+    group root
+    seclabel u:r:init:s0
+    oneshot
+    disabled
+
+service stinger_bootguard_ok /system/bin/sh /system/bin/stinger_bootguard.sh boot_ok
+    user root
+    group root
+    seclabel u:r:init:s0
+    oneshot
+    disabled
