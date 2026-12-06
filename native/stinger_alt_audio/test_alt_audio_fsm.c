@@ -339,8 +339,18 @@ static void test_ring_partial_and_burst_latency_cap(void) {
     assert(alt_rd_i16(tick + tick_b - 4u) == 0);
     assert(ring.len == 0u);
 
-    /* 300 ms burst while ACTIVE trims oldest excess cleanly to 80 ms latency target */
-    for (int i = 0; i < 30; ++i) {
+    /* 200 ms waking chime accumulated while CarPlay AltAudio OPEN handshake runs: ZERO drops! */
+    alt_ring_clear(&ring);
+    ring.total_ring_drops = 0u;
+    for (int i = 0; i < 20; ++i) {
+        alt_ring_push(&ring, loud, tick_b, 44100u, 2u, 0 /* idle/opening */);
+    }
+    assert(ring.total_ring_drops == 0u);
+    assert(ring.len == 20u * tick_b);
+
+    /* 700 ms burst while ACTIVE trims oldest excess cleanly to 250 ms latency target */
+    alt_ring_clear(&ring);
+    for (int i = 0; i < 70; ++i) {
         alt_ring_push(&ring, loud, tick_b, 44100u, 2u, 1);
     }
     assert(ring.total_ring_drops > 0u);

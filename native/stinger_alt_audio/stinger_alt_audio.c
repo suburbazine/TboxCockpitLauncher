@@ -34,7 +34,8 @@
 #define CARPLAY_AUDIO_TYPE_ALT    3
 
 #define ALT_TX_TICK_NS            10000000LL /* Exact 10.000 ms CLOCK_MONOTONIC tick */
-#define ALT_LIVE_WARMUP_FRAMES    4u         /* 40 ms silent warmup to prime Kia 32 ms buffer */
+#define ALT_LIVE_WARMUP_FRAMES    8u         /* 80 ms silent warmup so Kia AltAudio gate unmutes before sample 0 */
+#define ALT_LIVE_HOLDOFF_MS       600u       /* 600 ms silence holdoff keeps consecutive alerts on open channel */
 
 /* Verified Thumb-2 ARMv7 AAPCS signatures for libSdBridge.so exports */
 typedef int   (*fn_server_init_t)(void *ctx);
@@ -191,7 +192,7 @@ static void refresh_runtime_cfg_locked(void) {
         cfg.mode = m;
     }
     cfg.duck_enabled   = read_prop_int("persist.stinger.alt_duck", 0) ? 1 : 0;
-    cfg.holdoff_ms     = (uint32_t)read_prop_int("persist.stinger.alt_holdoff_ms", (int)ALT_DEFAULT_HOLDOFF);
+    cfg.holdoff_ms     = (uint32_t)read_prop_int("persist.stinger.alt_holdoff_ms", (int)ALT_LIVE_HOLDOFF_MS);
     cfg.peak_threshold = (uint32_t)read_prop_int("persist.stinger.alt_peak_th", (int)ALT_DEFAULT_PEAK_TH);
     cfg.warmup_frames  = (uint32_t)read_prop_int("persist.stinger.alt_warmup_frames", (int)ALT_LIVE_WARMUP_FRAMES);
     g_ext_flag         = read_prop_int("persist.stinger.alt_ext_flag", 1) ? 1 : 0;
@@ -494,6 +495,10 @@ static void *alt_audio_tx_thread(void *arg) {
             } else if (g_ring.len >= tick_bytes) {
                 alt_ring_pop_tick(&g_ring, tick_buf, tick_bytes);
                 have_tick = 1;
+                if (alt_pcm16_peak_abs(tick_buf, tick_bytes) > ALT_DEFAULT_PEAK_TH) {
+                    /* Raise active cap BEFORE blocking ~135 ms inside cb_start_alt() so RX never trims waking chime! */
+                    g_ring_active_hint = 1;
+                }
             }
             uint64_t gf = g_ring.total_gap_fills;
             uint64_t rd = g_ring.total_ring_drops;
@@ -514,6 +519,7 @@ static void *alt_audio_tx_thread(void *arg) {
                 alt_fsm_on_pcm(&g_fsm, tick_buf, tick_bytes, sr, ch);
             }
             int transitioned_active = (prev_state != ALT_STATE_ACTIVE && g_fsm.state == ALT_STATE_ACTIVE);
+            int still_idle = (g_fsm.state != ALT_STATE_ACTIVE);
             if (transitioned_active || (now_ms - last_status_ms) >= 2000ull) {
                 write_status_locked();
                 last_status_ms = now_ms;
@@ -526,6 +532,10 @@ static void *alt_audio_tx_thread(void *arg) {
                 tx_ticks = 0;
                 pthread_mutex_lock(&g_ring_mu);
                 g_ring_active_hint = 1;
+                pthread_mutex_unlock(&g_ring_mu);
+            } else if (still_idle) {
+                pthread_mutex_lock(&g_ring_mu);
+                g_ring_active_hint = 0;
                 pthread_mutex_unlock(&g_ring_mu);
             }
             continue;

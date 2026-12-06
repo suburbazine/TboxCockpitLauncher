@@ -15,11 +15,13 @@
  * AudioFlinger pauses 30..440 ms between overlapping or preempted alerts.
  */
 
-#define ALT_RING_CAP_BYTES       65536u /* ~371 ms @ 44.1 kHz stereo PCM16 */
-#define ALT_RING_IDLE_KEEP_MS    20u    /* Retain 20 ms pre-roll while IDLE */
-#define ALT_RING_MAX_ACTIVE_MS   160u   /* Trim backlog if ring exceeds 160 ms */
-#define ALT_RING_TRIM_TARGET_MS  80u    /* Trim target when backlog exceeds cap */
-#define ALT_RING_FADE_FRAMES     64u    /* ~1.45 ms click-free edge ramp @ 44.1 kHz */
+#define ALT_RING_CAP_BYTES       262144u /* ~1.48 s @ 44.1 kHz stereo PCM16 */
+#define ALT_RING_IDLE_KEEP_MS    20u     /* Retain 20 ms pre-roll while quiet IDLE */
+#define ALT_RING_IDLE_CAP_MS     500u    /* Never drop waking chimes during ~135 ms CarPlay OPEN */
+#define ALT_RING_IDLE_TRIM_MS    300u
+#define ALT_RING_MAX_ACTIVE_MS   600u    /* Trim backlog only if ring exceeds 600 ms */
+#define ALT_RING_TRIM_TARGET_MS  250u    /* Trim target when backlog exceeds cap */
+#define ALT_RING_FADE_FRAMES     64u     /* ~1.45 ms click-free edge ramp @ 44.1 kHz */
 
 #define ALT_POP_SILENCE_FILL     0
 #define ALT_POP_PARTIAL          1
@@ -127,10 +129,12 @@ static inline void alt_ring_push(
     }
     r->len += bytes;
 
-    /* Enforce latency ceiling so stale bursts never accumulate lag */
+    /* Enforce latency ceiling so stale bursts never accumulate lag, while keeping
+     * ample headroom (>500 ms) so short chimes are NEVER dropped during the ~135 ms
+     * CarPlay AltAudio RTSP open handshake. */
     uint32_t tick_b = alt_ring_tick_bytes(r->sample_rate, r->channels);
-    uint32_t max_ms = is_active_stream ? ALT_RING_MAX_ACTIVE_MS : 60u;
-    uint32_t tgt_ms = is_active_stream ? ALT_RING_TRIM_TARGET_MS : 40u;
+    uint32_t max_ms = is_active_stream ? ALT_RING_MAX_ACTIVE_MS : ALT_RING_IDLE_CAP_MS;
+    uint32_t tgt_ms = is_active_stream ? ALT_RING_TRIM_TARGET_MS : ALT_RING_IDLE_TRIM_MS;
     uint32_t cap_b  = (tick_b * max_ms) / 10u;
     if (cap_b > max_cap) cap_b = max_cap;
     if (r->len > cap_b) {

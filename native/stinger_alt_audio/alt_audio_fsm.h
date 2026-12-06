@@ -135,7 +135,7 @@ static inline void alt_fsm_update_cfg(alt_fsm_t *f, const alt_fsm_cfg_t *new_cfg
     alt_fsm_cfg_t sanitized = *new_cfg;
     if (sanitized.holdoff_ms < 150u) sanitized.holdoff_ms = 150u;
     if (sanitized.holdoff_ms > 2000u) sanitized.holdoff_ms = 2000u;
-    if (sanitized.warmup_frames > 10u) sanitized.warmup_frames = 10u;
+    if (sanitized.warmup_frames > 20u) sanitized.warmup_frames = 20u;
 
     int must_stop = 0;
     if (f->state == ALT_STATE_ACTIVE) {
