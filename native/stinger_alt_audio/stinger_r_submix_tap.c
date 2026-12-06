@@ -62,7 +62,8 @@
 #define SUBMIX_FRAME_BYTES         4U          /* 16-bit stereo */
 #define SUBMIX_BUFFER_FRAMES       480U        /* 10 ms @ 48 kHz */
 #define SUBMIX_BUFFER_BYTES        (SUBMIX_BUFFER_FRAMES * SUBMIX_FRAME_BYTES) /* 1920 B */
-#define SUBMIX_PREFILL_NS          40000000LL  /* 40 ms initial pre-fill to prime Kia 32 ms buffer */
+#define SUBMIX_PREFILL_NS          30000000LL  /* 30 ms ring-buffer lead (safe for AudioTrack) */
+#define SUBMIX_GAP_RESYNC_NS       25000000LL  /* Re-anchor pacing after any >25 ms AudioFlinger pause */
 
 /* Minimal AOSP 32-bit hardware/hardware.h + hardware/audio.h ABI structs */
 struct hw_module_t;
@@ -193,6 +194,7 @@ typedef struct {
     int64_t last_conn_attempt_ns;
     int pacing_active;
     int64_t pace_origin_ns;
+    int64_t last_write_end_ns;
     uint64_t paced_frames;
     uint64_t total_frames;
     /* Phase-continuous linear stereo resampler (48000 -> 44100 Hz) */
@@ -390,7 +392,8 @@ static int out_set_volume(struct audio_stream_out *s, float l, float r) {
 }
 static int out_get_render_position(const struct audio_stream_out *s, uint32_t *dsp) {
     const submix_out_t *out = (const submix_out_t *)s;
-    if (dsp) *dsp = (uint32_t)(out->total_frames & 0xFFFFFFFFULL);
+    uint64_t tf = __atomic_load_n(&out->total_frames, __ATOMIC_RELAXED);
+    if (dsp) *dsp = (uint32_t)(tf & 0xFFFFFFFFULL);
     return 0;
 }
 static int out_get_next_write_timestamp(const struct audio_stream_out *s, int64_t *ts) {
@@ -399,7 +402,7 @@ static int out_get_next_write_timestamp(const struct audio_stream_out *s, int64_
 static int out_get_presentation_position(const struct audio_stream_out *s,
                                          uint64_t *frames, struct timespec *ts) {
     const submix_out_t *out = (const submix_out_t *)s;
-    if (frames) *frames = out->total_frames;
+    if (frames) *frames = __atomic_load_n(&out->total_frames, __ATOMIC_RELAXED);
     if (ts) clock_gettime(CLOCK_MONOTONIC, ts);
     return 0;
 }
@@ -408,6 +411,7 @@ static int out_standby(struct audio_stream *s) {
     submix_out_t *out = (submix_out_t *)s;
     pthread_mutex_lock(&out->mu);
     out->pacing_active = 0;
+    out->last_write_end_ns = 0;
     out->paced_frames = 0;
     out->has_prev = 0;
     out->phase = 0.0;
@@ -425,6 +429,17 @@ static ssize_t out_write(struct audio_stream_out *s, const void *buffer, size_t 
 
     pthread_mutex_lock(&out->mu);
     ensure_sock_locked(out, now);
+
+    /* Re-anchor pacing immediately if AudioFlinger paused >25 ms between overlapping/preempted
+     * AudioTracks so we never fast-forward/drain the next AudioTrack buffer during catch-up. */
+    if (!out->pacing_active ||
+        (out->last_write_end_ns > 0 && (now - out->last_write_end_ns) > SUBMIX_GAP_RESYNC_NS)) {
+        out->pacing_active = 1;
+        out->pace_origin_ns = now;
+        out->paced_frames = 0;
+        out->has_prev = 0;
+        out->phase = 0.0;
+    }
 
     if (out->sock_fd >= 0 && in_frames > 0u) {
         const uint8_t *src_bytes = (const uint8_t *)buffer;
@@ -455,21 +470,15 @@ static ssize_t out_write(struct audio_stream_out *s, const void *buffer, size_t 
         }
     }
 
-    /* Drift-free CLOCK_MONOTONIC real-time pacing with 40 ms initial pre-fill lead */
-    if (!out->pacing_active) {
-        out->pacing_active = 1;
-        out->pace_origin_ns = now;
-        out->paced_frames = 0;
-    }
+    /* Drift-free CLOCK_MONOTONIC real-time pacing with 30 ms ring-buffer lead */
     out->paced_frames += in_frames;
-    out->total_frames += in_frames;
+    __atomic_add_fetch(&out->total_frames, in_frames, __ATOMIC_RELAXED);
 
     int64_t elapsed_audio_ns = (int64_t)((out->paced_frames * 1000000000ULL) / out->sample_rate);
     target_ns = out->pace_origin_ns + elapsed_audio_ns - SUBMIX_PREFILL_NS;
-    if (now > target_ns + 200000000LL) {
-        /* Resync after long pause */
+    if (now > target_ns + 100000000LL) {
         out->pace_origin_ns = now;
-        out->paced_frames = 0;
+        out->paced_frames = in_frames;
         target_ns = 0;
     }
     pthread_mutex_unlock(&out->mu);
@@ -477,6 +486,10 @@ static ssize_t out_write(struct audio_stream_out *s, const void *buffer, size_t 
     if (target_ns > now) {
         sleep_until_ns(target_ns);
     }
+
+    pthread_mutex_lock(&out->mu);
+    out->last_write_end_ns = mono_ns();
+    pthread_mutex_unlock(&out->mu);
     return (ssize_t)bytes;
 }
 

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -19,6 +20,7 @@
 
 #include "alt_audio_proto.h"
 #include "alt_audio_fsm.h"
+#include "alt_audio_ring.h"
 
 #define LOG_TAG "StingerAltAudio"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -30,6 +32,9 @@
 
 #define CARPLAY_AUDIO_TYPE_MEDIA  0
 #define CARPLAY_AUDIO_TYPE_ALT    3
+
+#define ALT_TX_TICK_NS            10000000LL /* Exact 10.000 ms CLOCK_MONOTONIC tick */
+#define ALT_LIVE_WARMUP_FRAMES    4u         /* 40 ms silent warmup to prime Kia 32 ms buffer */
 
 /* Verified Thumb-2 ARMv7 AAPCS signatures for libSdBridge.so exports */
 typedef int   (*fn_server_init_t)(void *ctx);
@@ -44,7 +49,12 @@ typedef int   (*fn_audio_push_frame_t)(void *handle, const void *pcm_data, int b
 typedef int   (*fn_alt_duck_t)(double duration_ms);
 typedef int   (*fn_alt_unduck_t)(double duration_ms);
 
+/* Lock hierarchy: g_ctrl_mu and g_ring_mu are NEVER held simultaneously! */
 static pthread_mutex_t g_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ring_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ring_cv;
+static int             g_ring_cv_init = 0;
+
 static pid_t           g_worker_pid = 0;
 
 static fn_server_init_t      real_server_init      = NULL;
@@ -70,10 +80,29 @@ static int            g_ext_flag          = 1;
 static alt_fsm_t      g_fsm;
 static uint64_t       g_dryrun_last_log_ms = 0;
 
-static uint64_t mono_ms(void) {
+/* Decoupled jitter ring buffer (guarded strictly by g_ring_mu) */
+static alt_pcm_ring_t g_ring;
+static int            g_ring_flush_req   = 0;
+static int            g_ring_active_hint = 0;
+static uint64_t       g_stat_gap_fills   = 0;
+static uint64_t       g_stat_ring_drops  = 0;
+
+static int64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static uint64_t mono_ms(void) {
+    return (uint64_t)(mono_ns() / 1000000LL);
+}
+
+static void sleep_until_ns(int64_t target_ns) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(target_ns / 1000000000LL);
+    ts.tv_nsec = (long)(target_ns % 1000000000LL);
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
+    }
 }
 
 static int read_prop_int(const char *key, int def_val) {
@@ -123,6 +152,8 @@ static void write_status_locked(void) {
             "closes=%llu\n"
             "frames_pushed=%llu\n"
             "dryrun_frames=%llu\n"
+            "gap_fills=%llu\n"
+            "ring_drops=%llu\n"
             "ducks=%llu\n"
             "unducks=%llu\n",
             (int)g_worker_pid,
@@ -141,6 +172,8 @@ static void write_status_locked(void) {
             (unsigned long long)g_fsm.total_closes,
             (unsigned long long)g_fsm.total_frames_pushed,
             (unsigned long long)g_fsm.total_dryrun_frames,
+            (unsigned long long)g_stat_gap_fills,
+            (unsigned long long)g_stat_ring_drops,
             (unsigned long long)g_fsm.total_ducks,
             (unsigned long long)g_fsm.total_unducks);
     fclose(fp);
@@ -157,10 +190,11 @@ static void refresh_runtime_cfg_locked(void) {
         if (m > ALT_MODE_LIVE) m = ALT_MODE_LIVE;
         cfg.mode = m;
     }
-    cfg.duck_enabled = read_prop_int("persist.stinger.alt_duck", 0) ? 1 : 0;
-    cfg.holdoff_ms = (uint32_t)read_prop_int("persist.stinger.alt_holdoff_ms", (int)ALT_DEFAULT_HOLDOFF);
+    cfg.duck_enabled   = read_prop_int("persist.stinger.alt_duck", 0) ? 1 : 0;
+    cfg.holdoff_ms     = (uint32_t)read_prop_int("persist.stinger.alt_holdoff_ms", (int)ALT_DEFAULT_HOLDOFF);
     cfg.peak_threshold = (uint32_t)read_prop_int("persist.stinger.alt_peak_th", (int)ALT_DEFAULT_PEAK_TH);
-    g_ext_flag = read_prop_int("persist.stinger.alt_ext_flag", 1) ? 1 : 0;
+    cfg.warmup_frames  = (uint32_t)read_prop_int("persist.stinger.alt_warmup_frames", (int)ALT_LIVE_WARMUP_FRAMES);
+    g_ext_flag         = read_prop_int("persist.stinger.alt_ext_flag", 1) ? 1 : 0;
 
     /* Consider CarPlay ready once either server_init or a Media start has been observed */
     int rplay_conn = read_prop_int("sys.suding.rplay.connected", 0);
@@ -278,7 +312,7 @@ static int read_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms) 
         pfd.revents = 0;
         int pr = poll(&pfd, 1, timeout_ms);
         if (pr == 0) {
-            return (got == 0) ? 0 : -2; /* clean idle timeout if nothing partial read */
+            return (got == 0) ? 0 : -2;
         }
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -316,7 +350,7 @@ static int bind_abstract_listener(void) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 2) < 0) {
+    if (listen(fd, 4) < 0) {
         ALOGE("listen(@%s) failed: %s", STINGER_ALT_SOCKET_NAME, strerror(errno));
         close(fd);
         return -1;
@@ -325,7 +359,11 @@ static int bind_abstract_listener(void) {
     return fd;
 }
 
-static void *alt_audio_server_thread(void *arg) {
+/*
+ * Thread 1 (RX): Reads SALT PCM packets from @stinger_nav_alt without ever blocking
+ * on libSdBridge.so or file I/O, pushing frames into the jitter ring buffer.
+ */
+static void *alt_audio_rx_thread(void *arg) {
     (void)arg;
     int srv_fd = -1;
     uint8_t hdr_buf[ALT_PROTO_HDR_BYTES];
@@ -345,14 +383,7 @@ static void *alt_audio_server_thread(void *arg) {
         apfd.events = POLLIN;
         apfd.revents = 0;
         int ar = poll(&apfd, 1, 500);
-        if (ar <= 0) {
-            pthread_mutex_lock(&g_ctrl_mu);
-            refresh_runtime_cfg_locked();
-            alt_fsm_on_idle_tick(&g_fsm, 500u);
-            write_status_locked();
-            pthread_mutex_unlock(&g_ctrl_mu);
-            continue;
-        }
+        if (ar <= 0) continue;
 
         int cli_fd = accept(srv_fd, NULL, NULL);
         if (cli_fd < 0) {
@@ -363,23 +394,9 @@ static void *alt_audio_server_thread(void *arg) {
         }
         ALOGI("Nav capture client connected (fd=%d)", cli_fd);
 
-        uint64_t last_status_ms = 0;
         while (1) {
-            int r = read_exact_timeout(cli_fd, hdr_buf, ALT_PROTO_HDR_BYTES, 50);
-            if (r == 0) {
-                /* 50 ms idle tick */
-                pthread_mutex_lock(&g_ctrl_mu);
-                int prev_state = g_fsm.state;
-                refresh_runtime_cfg_locked();
-                alt_fsm_on_idle_tick(&g_fsm, 50u);
-                uint64_t now = mono_ms();
-                if (g_fsm.state != prev_state || (now - last_status_ms) >= 2000ull) {
-                    write_status_locked();
-                    last_status_ms = now;
-                }
-                pthread_mutex_unlock(&g_ctrl_mu);
-                continue;
-            }
+            int r = read_exact_timeout(cli_fd, hdr_buf, ALT_PROTO_HDR_BYTES, 250);
+            if (r == 0) continue;
             if (r < 0) {
                 ALOGI("Nav capture client disconnected (r=%d)", r);
                 break;
@@ -399,40 +416,208 @@ static void *alt_audio_server_thread(void *arg) {
                 }
             }
 
-            pthread_mutex_lock(&g_ctrl_mu);
-            int prev_state = g_fsm.state;
-            refresh_runtime_cfg_locked();
             if (hdr.msg_type == ALT_MSG_PCM_FRAME) {
-                alt_fsm_on_pcm(&g_fsm, pcm_buf, hdr.payload_bytes, hdr.sample_rate, hdr.channels);
+                pthread_mutex_lock(&g_ring_mu);
+                alt_ring_push(&g_ring, pcm_buf, hdr.payload_bytes,
+                              hdr.sample_rate, hdr.channels, g_ring_active_hint);
+                pthread_cond_signal(&g_ring_cv);
+                pthread_mutex_unlock(&g_ring_mu);
             } else if (hdr.msg_type == ALT_MSG_FLUSH_STOP) {
-                alt_fsm_force_stop(&g_fsm);
-            } else if (hdr.msg_type == ALT_MSG_HEARTBEAT) {
-                alt_fsm_on_idle_tick(&g_fsm, 50u);
+                pthread_mutex_lock(&g_ring_mu);
+                alt_ring_clear(&g_ring);
+                g_ring_flush_req = 1;
+                pthread_cond_signal(&g_ring_cv);
+                pthread_mutex_unlock(&g_ring_mu);
             }
-            uint64_t now = mono_ms();
-            if (g_fsm.state != prev_state || (now - last_status_ms) >= 1000ull) {
-                write_status_locked();
-                last_status_ms = now;
-            }
-            pthread_mutex_unlock(&g_ctrl_mu);
         }
 
         close(cli_fd);
-        pthread_mutex_lock(&g_ctrl_mu);
-        alt_fsm_force_stop(&g_fsm);
-        write_status_locked();
-        pthread_mutex_unlock(&g_ctrl_mu);
     }
     return NULL;
 }
 
-/* Must be called with g_ctrl_mu held. Fork-safe: only spawns the socket worker
- * inside the live forked CarPlay worker child that actually invokes libSdBridge.so,
- * never in sdCarplaySvc's single-threaded supervisor parent before fork(). */
+/*
+ * Thread 2 (TX Pacer): Drives CarPlay AltAudio (streamType=101) on a drift-free
+ * exact 10.000 ms CLOCK_MONOTONIC cadence while ACTIVE.
+ *
+ * Whenever Android AudioFlinger pauses between overlapping or preempted alerts
+ * (e.g. 50..440 ms), this pacer automatically injects click-free silence frames
+ * on schedule so Kia's 44.1 kHz CarPlay AltAudio buffer NEVER starves or underruns!
+ */
+static void *alt_audio_tx_thread(void *arg) {
+    (void)arg;
+    setpriority(PRIO_PROCESS, 0, -10);
+
+    uint8_t tick_buf[ALT_FRAME_BYTES];
+    int64_t  tx_origin_ns   = 0;
+    int64_t  tx_ticks       = 0;
+    uint64_t last_cfg_ms    = 0;
+    uint64_t last_status_ms = 0;
+
+    while (1) {
+        int is_active = 0;
+        pthread_mutex_lock(&g_ctrl_mu);
+        is_active = (g_fsm.state == ALT_STATE_ACTIVE);
+        pthread_mutex_unlock(&g_ctrl_mu);
+
+        if (!is_active) {
+            /* IDLE: wait cleanly on g_ring_cv for at least 1 full 10 ms tick or flush */
+            uint32_t sr = 44100u;
+            uint16_t ch = 2u;
+            uint32_t tick_bytes = alt_ring_tick_bytes(sr, ch);
+            int have_tick = 0;
+            int flush_now = 0;
+
+            pthread_mutex_lock(&g_ring_mu);
+            g_ring_active_hint = 0;
+            sr = g_ring.sample_rate;
+            ch = g_ring.channels;
+            tick_bytes = alt_ring_tick_bytes(sr, ch);
+            if (tick_bytes > ALT_FRAME_BYTES) tick_bytes = ALT_FRAME_BYTES;
+
+            if (!g_ring_flush_req && g_ring.len < tick_bytes) {
+                int64_t wait_until = mono_ns() + 100000000LL; /* 100 ms idle poll */
+                struct timespec ts;
+                ts.tv_sec  = (time_t)(wait_until / 1000000000LL);
+                ts.tv_nsec = (long)(wait_until % 1000000000LL);
+                pthread_cond_timedwait(&g_ring_cv, &g_ring_mu, &ts);
+                sr = g_ring.sample_rate;
+                ch = g_ring.channels;
+                tick_bytes = alt_ring_tick_bytes(sr, ch);
+                if (tick_bytes > ALT_FRAME_BYTES) tick_bytes = ALT_FRAME_BYTES;
+            }
+
+            if (g_ring_flush_req) {
+                g_ring_flush_req = 0;
+                alt_ring_clear(&g_ring);
+                flush_now = 1;
+            } else if (g_ring.len >= tick_bytes) {
+                alt_ring_pop_tick(&g_ring, tick_buf, tick_bytes);
+                have_tick = 1;
+            }
+            uint64_t gf = g_ring.total_gap_fills;
+            uint64_t rd = g_ring.total_ring_drops;
+            pthread_mutex_unlock(&g_ring_mu);
+
+            uint64_t now_ms = mono_ms();
+            pthread_mutex_lock(&g_ctrl_mu);
+            g_stat_gap_fills  = gf;
+            g_stat_ring_drops = rd;
+            if (flush_now || (now_ms - last_cfg_ms) >= 250ull || have_tick) {
+                refresh_runtime_cfg_locked();
+                last_cfg_ms = now_ms;
+            }
+            int prev_state = g_fsm.state;
+            if (flush_now) {
+                alt_fsm_force_stop(&g_fsm);
+            } else if (have_tick) {
+                alt_fsm_on_pcm(&g_fsm, tick_buf, tick_bytes, sr, ch);
+            }
+            int transitioned_active = (prev_state != ALT_STATE_ACTIVE && g_fsm.state == ALT_STATE_ACTIVE);
+            if (transitioned_active || (now_ms - last_status_ms) >= 2000ull) {
+                write_status_locked();
+                last_status_ms = now_ms;
+            }
+            pthread_mutex_unlock(&g_ctrl_mu);
+
+            if (transitioned_active) {
+                /* Anchor exact 10.000 ms CLOCK_MONOTONIC TX cadence immediately after warmup+wake */
+                tx_origin_ns = mono_ns();
+                tx_ticks = 0;
+                pthread_mutex_lock(&g_ring_mu);
+                g_ring_active_hint = 1;
+                pthread_mutex_unlock(&g_ring_mu);
+            }
+            continue;
+        }
+
+        /* ACTIVE: sleep until next exact 10.000 ms CLOCK_MONOTONIC deadline (holding NO locks!) */
+        tx_ticks++;
+        int64_t target_ns = tx_origin_ns + tx_ticks * ALT_TX_TICK_NS;
+        int64_t now_ns = mono_ns();
+        if (target_ns > now_ns) {
+            sleep_until_ns(target_ns);
+            now_ns = mono_ns();
+        } else if (now_ns > target_ns + 200000000LL) {
+            /* Re-anchor after major scheduler stall / suspend */
+            tx_origin_ns = now_ns;
+            tx_ticks = 0;
+        }
+
+        /* Pop exactly 10 ms of real PCM or click-free faded silence from jitter ring */
+        uint32_t sr = 44100u;
+        uint16_t ch = 2u;
+        uint32_t tick_bytes = 0u;
+        int flush_now = 0;
+
+        pthread_mutex_lock(&g_ring_mu);
+        if (g_ring_flush_req) {
+            g_ring_flush_req = 0;
+            alt_ring_clear(&g_ring);
+            flush_now = 1;
+        } else {
+            sr = g_ring.sample_rate;
+            ch = g_ring.channels;
+            tick_bytes = alt_ring_tick_bytes(sr, ch);
+            if (tick_bytes > ALT_FRAME_BYTES) tick_bytes = ALT_FRAME_BYTES;
+            alt_ring_pop_tick(&g_ring, tick_buf, tick_bytes);
+        }
+        uint64_t gf = g_ring.total_gap_fills;
+        uint64_t rd = g_ring.total_ring_drops;
+        pthread_mutex_unlock(&g_ring_mu);
+
+        uint64_t now_ms = (uint64_t)(now_ns / 1000000LL);
+        pthread_mutex_lock(&g_ctrl_mu);
+        g_stat_gap_fills  = gf;
+        g_stat_ring_drops = rd;
+        if (flush_now || (now_ms - last_cfg_ms) >= 250ull) {
+            refresh_runtime_cfg_locked();
+            last_cfg_ms = now_ms;
+        }
+        if (flush_now) {
+            alt_fsm_force_stop(&g_fsm);
+        } else {
+            alt_fsm_on_pcm(&g_fsm, tick_buf, tick_bytes, sr, ch);
+        }
+        int closed_now = (g_fsm.state != ALT_STATE_ACTIVE);
+        if (closed_now) {
+            /* Write status file only after stream closes (never block active 10 ms audio loop!) */
+            write_status_locked();
+            last_status_ms = now_ms;
+        }
+        pthread_mutex_unlock(&g_ctrl_mu);
+
+        if (closed_now) {
+            pthread_mutex_lock(&g_ring_mu);
+            g_ring_active_hint = 0;
+            alt_ring_clear(&g_ring);
+            pthread_mutex_unlock(&g_ring_mu);
+        }
+    }
+    return NULL;
+}
+
+/* Must be called with g_ctrl_mu held. Fork-safe: only spawns the RX + TX worker
+ * threads inside the live forked CarPlay worker child that actually invokes
+ * libSdBridge.so, never in sdCarplaySvc's single-threaded supervisor parent. */
 static void ensure_worker_started_locked(void) {
     pid_t me = getpid();
     if (g_worker_pid == me) return;
     g_worker_pid = me;
+
+    pthread_mutex_lock(&g_ring_mu);
+    if (!g_ring_cv_init) {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&g_ring_cv, &ca);
+        pthread_condattr_destroy(&ca);
+        g_ring_cv_init = 1;
+    }
+    alt_ring_init(&g_ring, 44100u, 2u);
+    g_ring_flush_req   = 0;
+    g_ring_active_hint = 0;
+    pthread_mutex_unlock(&g_ring_mu);
 
     alt_fsm_ops_t ops;
     memset(&ops, 0, sizeof(ops));
@@ -448,17 +633,20 @@ static void ensure_worker_started_locked(void) {
     refresh_runtime_cfg_locked();
     write_status_locked();
 
-    pthread_t tid;
+    pthread_t rx_tid, tx_tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&tid, &attr, alt_audio_server_thread, NULL) != 0) {
-        ALOGE("Failed to create alt_audio_server_thread (pid=%d)", (int)me);
-    } else {
-        ALOGI("StingerAltAudio worker started in pid=%d (mode=%d duck=%d)",
-              (int)me, g_fsm.cfg.mode, g_fsm.cfg.duck_enabled);
-    }
+    int rx_ok = (pthread_create(&rx_tid, &attr, alt_audio_rx_thread, NULL) == 0);
+    int tx_ok = (pthread_create(&tx_tid, &attr, alt_audio_tx_thread, NULL) == 0);
     pthread_attr_destroy(&attr);
+
+    if (!rx_ok || !tx_ok) {
+        ALOGE("Failed creating AltAudio threads in pid=%d (rx=%d tx=%d)", (int)me, rx_ok, tx_ok);
+    } else {
+        ALOGI("StingerAltAudio RX+TX pacer started in pid=%d (mode=%d duck=%d warmup=%u)",
+              (int)me, g_fsm.cfg.mode, g_fsm.cfg.duck_enabled, g_fsm.cfg.warmup_frames);
+    }
 }
 
 __attribute__((constructor))
@@ -500,6 +688,11 @@ void carplay_reverse_server_stop(void *ctx) {
     }
     fn_server_stop_t fn = real_server_stop;
     pthread_mutex_unlock(&g_ctrl_mu);
+
+    pthread_mutex_lock(&g_ring_mu);
+    alt_ring_clear(&g_ring);
+    g_ring_active_hint = 0;
+    pthread_mutex_unlock(&g_ring_mu);
 
     ALOGI("Intercepted carplay_reverse_server_stop (pid=%d, AltAudio torn down)", (int)getpid());
     if (fn) fn(ctx);

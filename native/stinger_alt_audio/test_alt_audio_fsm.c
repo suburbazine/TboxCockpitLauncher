@@ -5,6 +5,7 @@
 
 #include "alt_audio_proto.h"
 #include "alt_audio_fsm.h"
+#include "alt_audio_ring.h"
 
 typedef struct {
     int      start_calls;
@@ -258,6 +259,99 @@ static void test_no_duck_mode_and_idle_tick_timeout(void) {
     assert(m.stop_calls == 1 && m.duck_calls == 0 && m.unduck_calls == 0);
 }
 
+static void test_ring_overlapping_gap_keeps_alt_audio_fed(void) {
+    alt_fsm_t f;
+    mock_bridge_t m;
+    make_fsm(&f, &m, ALT_MODE_LIVE, 0, 1);
+
+    alt_pcm_ring_t ring;
+    alt_ring_init(&ring, 44100u, 2u);
+    const uint32_t tick_b = alt_ring_tick_bytes(44100u, 2u);
+    assert(tick_b == 1764u);
+
+    uint8_t loud[1764];
+    uint8_t tick[1764];
+    fill_pcm_const(loud, sizeof(loud), 10000);
+
+    /* Event #1: 50 ms (5 ticks) pushed to ring & pumped */
+    for (int i = 0; i < 5; ++i) {
+        alt_ring_push(&ring, loud, tick_b, 44100u, 2u, f.state == ALT_STATE_ACTIVE);
+        int rc = alt_ring_pop_tick(&ring, tick, tick_b);
+        assert(rc == ALT_POP_FULL);
+        alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    }
+    assert(f.state == ALT_STATE_ACTIVE);
+    assert(m.start_calls == 1);
+    int pushes_before_gap = m.push_calls;
+    uint32_t bytes_before_gap = m.total_bytes_pushed;
+
+    /* 200 ms mid-session AudioFlinger gap (ZERO writes into ring!) -> TX pacer MUST keep pushing 1764 B/tick */
+    for (int i = 0; i < 20; ++i) {
+        int rc = alt_ring_pop_tick(&ring, tick, tick_b);
+        assert(rc == ALT_POP_SILENCE_FILL);
+        if (i == 0) {
+            /* First gap tick ramps smoothly down from last_l=10000 to 0 (no harsh step!) */
+            int16_t s0 = alt_rd_i16(tick);
+            int16_t s_end = alt_rd_i16(tick + tick_b - 4u);
+            assert(s0 == 10000 && s_end == 0);
+        } else {
+            assert(alt_pcm16_peak_abs(tick, tick_b) == 0u);
+        }
+        alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    }
+    assert(f.state == ALT_STATE_ACTIVE);
+    assert(m.stop_calls == 0);
+    assert(m.push_calls == pushes_before_gap + 20);
+    assert(m.total_bytes_pushed == bytes_before_gap + 20u * tick_b);
+    assert(ring.total_gap_fills == 20u);
+
+    /* Event #2 arrives while channel is STILL open: smooth fade-in, zero underrun, resets holdoff */
+    alt_ring_push(&ring, loud, tick_b, 44100u, 2u, 1);
+    int rc2 = alt_ring_pop_tick(&ring, tick, tick_b);
+    assert(rc2 == ALT_POP_FULL);
+    assert(alt_rd_i16(tick) == 0); /* fade-in starts cleanly at 0 */
+    assert(alt_rd_i16(tick + tick_b - 4u) == 10000); /* reaches full amplitude */
+    alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    assert(f.state == ALT_STATE_ACTIVE && f.silent_ms == 0u);
+
+    /* Trailing 450 ms silence cleanly releases AltAudio */
+    for (int i = 0; i < 46; ++i) {
+        alt_ring_pop_tick(&ring, tick, tick_b);
+        alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    }
+    assert(f.state == ALT_STATE_IDLE);
+    assert(m.start_calls == 1 && m.stop_calls == 1);
+}
+
+static void test_ring_partial_and_burst_latency_cap(void) {
+    alt_pcm_ring_t ring;
+    alt_ring_init(&ring, 44100u, 2u);
+    const uint32_t tick_b = alt_ring_tick_bytes(44100u, 2u);
+    uint8_t loud[1764];
+    uint8_t tick[1764];
+    fill_pcm_const(loud, sizeof(loud), 6000);
+
+    /* Partial chunk (< 10 ms) pops cleanly with fade-out tail padding */
+    alt_ring_push(&ring, loud, 800u, 44100u, 2u, 1);
+    int rc = alt_ring_pop_tick(&ring, tick, tick_b);
+    assert(rc == ALT_POP_PARTIAL);
+    assert(alt_rd_i16(tick + 796u) == 6000);
+    assert(alt_rd_i16(tick + tick_b - 4u) == 0);
+    assert(ring.len == 0u);
+
+    /* 300 ms burst while ACTIVE trims oldest excess cleanly to 80 ms latency target */
+    for (int i = 0; i < 30; ++i) {
+        alt_ring_push(&ring, loud, tick_b, 44100u, 2u, 1);
+    }
+    assert(ring.total_ring_drops > 0u);
+    assert(ring.len <= (tick_b * ALT_RING_MAX_ACTIVE_MS) / 10u);
+    assert((ring.len % 4u) == 0u);
+
+    /* Sample-rate switch resets ring cleanly */
+    alt_ring_push(&ring, loud, 1600u, 48000u, 2u, 1);
+    assert(ring.sample_rate == 48000u && ring.len == 1600u);
+}
+
 int main(void) {
     test_proto_roundtrip_and_validation();
     test_silence_stays_idle();
@@ -265,6 +359,8 @@ int main(void) {
     test_disconnect_and_session_drop_unduck_safely();
     test_dryrun_and_disabled_never_open_stream();
     test_no_duck_mode_and_idle_tick_timeout();
-    printf("ALL 6 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
+    test_ring_overlapping_gap_keeps_alt_audio_fed();
+    test_ring_partial_and_burst_latency_cap();
+    printf("ALL 8 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
     return 0;
 }
