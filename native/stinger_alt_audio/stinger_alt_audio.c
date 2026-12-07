@@ -33,9 +33,11 @@
 #define CARPLAY_AUDIO_TYPE_MEDIA  0
 #define CARPLAY_AUDIO_TYPE_ALT    3
 
-#define ALT_TX_TICK_NS            10000000LL /* Exact 10.000 ms CLOCK_MONOTONIC tick */
-#define ALT_LIVE_WARMUP_FRAMES    8u         /* 80 ms silent warmup so Kia AltAudio gate unmutes before sample 0 */
-#define ALT_LIVE_HOLDOFF_MS       600u       /* 600 ms silence holdoff keeps consecutive alerts on open channel */
+#define ALT_TX_TICK_NS                10000000LL /* Exact 10.000 ms CLOCK_MONOTONIC tick */
+#define ALT_LIVE_WARMUP_FRAMES        6u         /* 60 ms total unmute silence: 20 ms prime + 40 ms paced @ 10 ms */
+#define ALT_LIVE_PRIME_FRAMES         2u         /* Never burst >20 ms synchronously into Kia's 32 ms AltAudio buffer */
+#define ALT_LIVE_HOLDOFF_MS           600u       /* 600 ms silence holdoff keeps consecutive alerts on open channel */
+#define ALT_REOPEN_COOLDOWN_MS        180ull     /* Min wait after stop_ext(h,1) before next start_ext(...,1) */
 
 /* Verified Thumb-2 ARMv7 AAPCS signatures for libSdBridge.so exports */
 typedef int   (*fn_server_init_t)(void *ctx);
@@ -79,7 +81,10 @@ static int            g_cached_channels   = 2;
 static int            g_ext_flag          = 1;
 
 static alt_fsm_t      g_fsm;
-static uint64_t       g_dryrun_last_log_ms = 0;
+static uint64_t       g_dryrun_last_log_ms  = 0;
+static uint64_t       g_last_close_ms       = 0;
+static uint64_t       g_last_push_err_log_ms = 0;
+static uint64_t       g_stat_cooldown_waits = 0;
 
 /* Decoupled jitter ring buffer (guarded strictly by g_ring_mu) */
 static alt_pcm_ring_t g_ring;
@@ -155,6 +160,11 @@ static void write_status_locked(void) {
             "dryrun_frames=%llu\n"
             "gap_fills=%llu\n"
             "ring_drops=%llu\n"
+            "start_failures=%llu\n"
+            "push_errors=%llu\n"
+            "last_push_rc=%d\n"
+            "error_resets=%llu\n"
+            "cooldown_waits=%llu\n"
             "ducks=%llu\n"
             "unducks=%llu\n",
             (int)g_worker_pid,
@@ -175,6 +185,11 @@ static void write_status_locked(void) {
             (unsigned long long)g_fsm.total_dryrun_frames,
             (unsigned long long)g_stat_gap_fills,
             (unsigned long long)g_stat_ring_drops,
+            (unsigned long long)g_fsm.total_start_failures,
+            (unsigned long long)g_fsm.total_push_errors,
+            g_fsm.last_push_rc,
+            (unsigned long long)g_fsm.total_error_resets,
+            (unsigned long long)g_stat_cooldown_waits,
             (unsigned long long)g_fsm.total_ducks,
             (unsigned long long)g_fsm.total_unducks);
     fclose(fp);
@@ -249,6 +264,7 @@ static void cb_stop_alt(void *user_ctx, void *alt_handle) {
     } else if (real_audio_stop) {
         real_audio_stop(alt_handle);
     }
+    g_last_close_ms = mono_ms();
 }
 
 /* libSdBridge.so carplay_reverse_audio_push_frame allocates a 1480-byte local stack
@@ -267,7 +283,15 @@ static int cb_push_frame(void *user_ctx, void *alt_handle, const uint8_t *pcm, u
         chunk &= ~3u; /* preserve 4-byte stereo 16-bit frame alignment */
         if (chunk == 0u) break;
         int rc = real_audio_push_frame(alt_handle, pcm + off, (int)chunk);
-        if (rc < 0) return rc;
+        if (rc < 0) {
+            uint64_t now = mono_ms();
+            if (now - g_last_push_err_log_ms >= 1000ull) {
+                g_last_push_err_log_ms = now;
+                ALOGW("carplay_reverse_audio_push_frame failed rc=%d (off=%u/%u handle=%p)",
+                      rc, off, bytes, alt_handle);
+            }
+            return rc;
+        }
         off += chunk;
     }
     return 0;
@@ -505,6 +529,10 @@ static void *alt_audio_tx_thread(void *arg) {
             pthread_mutex_unlock(&g_ring_mu);
 
             uint64_t now_ms = mono_ms();
+            int want_paced_open = 0;
+            uint64_t cooldown_rem_ms = 0;
+            uint32_t paced_silence_frames = 0u;
+
             pthread_mutex_lock(&g_ctrl_mu);
             g_stat_gap_fills  = gf;
             g_stat_ring_drops = rd;
@@ -512,9 +540,36 @@ static void *alt_audio_tx_thread(void *arg) {
                 refresh_runtime_cfg_locked();
                 last_cfg_ms = now_ms;
             }
+            if (!flush_now && have_tick &&
+                g_fsm.cfg.mode == ALT_MODE_LIVE &&
+                g_fsm.cfg.session_ready &&
+                alt_pcm16_peak_abs(tick_buf, tick_bytes) > g_fsm.cfg.peak_threshold) {
+                want_paced_open = 1;
+                if (g_last_close_ms > 0ull && now_ms >= g_last_close_ms &&
+                    (now_ms - g_last_close_ms) < ALT_REOPEN_COOLDOWN_MS) {
+                    cooldown_rem_ms = ALT_REOPEN_COOLDOWN_MS - (now_ms - g_last_close_ms);
+                }
+            }
+            pthread_mutex_unlock(&g_ctrl_mu);
+
+            /* Wait out post-close teardown cooldown with NO locks held so RX keeps buffering chimes */
+            if (want_paced_open && cooldown_rem_ms > 0ull) {
+                sleep_until_ns(mono_ns() + (int64_t)cooldown_rem_ms * 1000000LL);
+                now_ms = mono_ms();
+            }
+
+            pthread_mutex_lock(&g_ctrl_mu);
+            if (want_paced_open && cooldown_rem_ms > 0ull) {
+                g_stat_cooldown_waits++;
+            }
             int prev_state = g_fsm.state;
             if (flush_now) {
                 alt_fsm_force_stop(&g_fsm);
+            } else if (want_paced_open) {
+                uint32_t total_warm = g_fsm.cfg.warmup_frames;
+                uint32_t prime = (total_warm < ALT_LIVE_PRIME_FRAMES) ? total_warm : ALT_LIVE_PRIME_FRAMES;
+                paced_silence_frames = (total_warm > prime) ? (total_warm - prime) : 0u;
+                alt_fsm_open_paced(&g_fsm, sr, ch, prime, tick_bytes);
             } else if (have_tick) {
                 alt_fsm_on_pcm(&g_fsm, tick_buf, tick_bytes, sr, ch);
             }
@@ -527,12 +582,19 @@ static void *alt_audio_tx_thread(void *arg) {
             pthread_mutex_unlock(&g_ctrl_mu);
 
             if (transitioned_active) {
-                /* Anchor exact 10.000 ms CLOCK_MONOTONIC TX cadence immediately after warmup+wake */
-                tx_origin_ns = mono_ns();
-                tx_ticks = 0;
+                /* Prepend waking frame + remaining paced unmute silence to front of ring so the
+                 * 10.000 ms TX loop delivers every frame without overstuffing Kia's 32 ms buffer. */
                 pthread_mutex_lock(&g_ring_mu);
                 g_ring_active_hint = 1;
+                alt_ring_push_front(&g_ring, tick_buf, tick_bytes);
+                if (paced_silence_frames > 0u) {
+                    alt_ring_push_front(&g_ring, NULL, paced_silence_frames * tick_bytes);
+                }
                 pthread_mutex_unlock(&g_ring_mu);
+
+                /* Anchor exact 10.000 ms CLOCK_MONOTONIC TX cadence immediately after 20 ms prime */
+                tx_origin_ns = mono_ns();
+                tx_ticks = 0;
             } else if (still_idle) {
                 pthread_mutex_lock(&g_ring_mu);
                 g_ring_active_hint = 0;

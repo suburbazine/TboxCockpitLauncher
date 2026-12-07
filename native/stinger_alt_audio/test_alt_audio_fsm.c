@@ -19,6 +19,7 @@ typedef struct {
     uint16_t last_channels;
     uint32_t first_nonzero_push_idx;
     int      fake_handle_token;
+    int      fail_push_rc;
 } mock_bridge_t;
 
 static void *mock_start(void *ctx, uint32_t rate, uint16_t ch) {
@@ -38,6 +39,9 @@ static void mock_stop(void *ctx, void *h) {
 static int mock_push(void *ctx, void *h, const uint8_t *pcm, uint32_t bytes) {
     mock_bridge_t *m = (mock_bridge_t *)ctx;
     assert(h == &m->fake_handle_token);
+    if (m->fail_push_rc < 0) {
+        return m->fail_push_rc;
+    }
     m->push_calls++;
     m->total_bytes_pushed += bytes;
     if (m->first_nonzero_push_idx == 0 && alt_pcm16_peak_abs(pcm, bytes) > 0u) {
@@ -362,6 +366,85 @@ static void test_ring_partial_and_burst_latency_cap(void) {
     assert(ring.sample_rate == 48000u && ring.len == 1600u);
 }
 
+static void test_paced_open_caps_prime_burst_and_preserves_waking_frame(void) {
+    alt_fsm_t f;
+    mock_bridge_t m;
+    make_fsm(&f, &m, ALT_MODE_LIVE, 0, 1);
+
+    alt_pcm_ring_t ring;
+    alt_ring_init(&ring, 44100u, 2u);
+    const uint32_t tick_b = alt_ring_tick_bytes(44100u, 2u);
+
+    uint8_t wake[1764], frame2[1764], tick[1764];
+    fill_pcm_const(wake, sizeof(wake), 7777);
+    fill_pcm_const(frame2, sizeof(frame2), 8888);
+
+    /* Simulate RX queuing frame2 during ~135 ms CarPlay OPEN handshake */
+    alt_ring_push(&ring, frame2, tick_b, 44100u, 2u, 1);
+
+    /* Requesting 8 prime frames must clamp to ALT_MAX_PRIME_FRAMES (2 = 20 ms < 32 ms Kia latency) */
+    int opened = alt_fsm_open_paced(&f, 44100u, 2u, 8u, tick_b);
+    assert(opened == 1);
+    assert(f.state == ALT_STATE_ACTIVE);
+    assert(m.start_calls == 1);
+    assert(m.push_calls == 2); /* Strictly <= 20 ms burst */
+    assert(m.first_nonzero_push_idx == 0); /* Both prime frames are pure silence */
+
+    /* Prepend waking frame + 4 paced silent unmute ticks (40 ms) to front of ring */
+    alt_ring_push_front(&ring, wake, tick_b);
+    alt_ring_push_front(&ring, NULL, 4u * tick_b);
+
+    /* Ticks 1..4 must be paced silence, tick 5 = wake (7777), tick 6 = frame2 (8888) */
+    for (int i = 0; i < 4; ++i) {
+        assert(alt_ring_pop_tick(&ring, tick, tick_b) == ALT_POP_FULL);
+        assert(alt_pcm16_peak_abs(tick, tick_b) == 0u);
+        alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    }
+    assert(alt_ring_pop_tick(&ring, tick, tick_b) == ALT_POP_FULL);
+    assert(alt_rd_i16(tick) == 7777);
+    alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+    assert(m.first_nonzero_push_idx == 7); /* 2 prime + 4 paced silence + 1 wake */
+
+    assert(alt_ring_pop_tick(&ring, tick, tick_b) == ALT_POP_FULL);
+    assert(alt_rd_i16(tick) == 8888);
+    alt_fsm_on_pcm(&f, tick, tick_b, 44100u, 2u);
+}
+
+static void test_push_errors_auto_reset_wedged_handle(void) {
+    alt_fsm_t f;
+    mock_bridge_t m;
+    make_fsm(&f, &m, ALT_MODE_LIVE, 1, 1);
+
+    uint8_t loud[ALT_FRAME_BYTES];
+    fill_pcm_const(loud, sizeof(loud), 5000);
+    alt_fsm_on_pcm(&f, loud, sizeof(loud), 48000u, 2u);
+    assert(f.state == ALT_STATE_ACTIVE && m.start_calls == 1);
+
+    /* Transient push error resets consecutive counter once pushes succeed again */
+    m.fail_push_rc = -1;
+    alt_fsm_on_pcm(&f, loud, sizeof(loud), 48000u, 2u);
+    assert(f.total_push_errors == 1u && f.consec_push_errors == 1u && f.last_push_rc == -1);
+    m.fail_push_rc = 0;
+    alt_fsm_on_pcm(&f, loud, sizeof(loud), 48000u, 2u);
+    assert(f.consec_push_errors == 0u && f.state == ALT_STATE_ACTIVE);
+
+    /* 10 consecutive push failures must auto-close & unduck wedged handle */
+    m.fail_push_rc = -5;
+    for (uint32_t i = 0u; i < ALT_MAX_CONSEC_PUSH_ERRS; ++i) {
+        alt_fsm_on_pcm(&f, loud, sizeof(loud), 48000u, 2u);
+    }
+    assert(f.state == ALT_STATE_IDLE);
+    assert(f.is_ducked == 0);
+    assert(f.total_error_resets == 1u);
+    assert(f.last_push_rc == -5);
+    assert(m.stop_calls == 1 && m.unduck_calls == 1);
+
+    /* Next active frame cleanly opens a fresh handle */
+    m.fail_push_rc = 0;
+    alt_fsm_on_pcm(&f, loud, sizeof(loud), 48000u, 2u);
+    assert(f.state == ALT_STATE_ACTIVE && m.start_calls == 2);
+}
+
 int main(void) {
     test_proto_roundtrip_and_validation();
     test_silence_stays_idle();
@@ -371,6 +454,8 @@ int main(void) {
     test_no_duck_mode_and_idle_tick_timeout();
     test_ring_overlapping_gap_keeps_alt_audio_fed();
     test_ring_partial_and_burst_latency_cap();
-    printf("ALL 8 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
+    test_paced_open_caps_prime_burst_and_preserves_waking_frame();
+    test_push_errors_auto_reset_wedged_handle();
+    printf("ALL 10 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
     return 0;
 }

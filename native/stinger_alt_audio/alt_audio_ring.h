@@ -149,6 +149,57 @@ static inline void alt_ring_push(
     }
 }
 
+/*
+ * Prepend bytes (or silence if pcm == NULL) to the front of the ring buffer.
+ * Used after a paced AltAudio OPEN to queue remaining leading gate-unmute silence
+ * and the waking PCM frame for exact 10 ms TX pacing without bursting >20 ms into
+ * the head unit's 32 ms AltAudio jitter buffer.
+ */
+static inline void alt_ring_push_front(
+    alt_pcm_ring_t *r,
+    const uint8_t *pcm,
+    uint32_t bytes
+) {
+    if (!r || bytes == 0u) return;
+    uint32_t fb = alt_ring_frame_bytes(r->channels);
+    bytes -= (bytes % fb);
+    if (bytes == 0u) return;
+
+    uint32_t max_cap = ALT_RING_CAP_BYTES - (ALT_RING_CAP_BYTES % fb);
+    if (bytes > max_cap) {
+        bytes = max_cap;
+    }
+    if (r->len + bytes > max_cap) {
+        /* Trim newest tail only if ring would exceed 1.48 s physical capacity */
+        uint32_t excess = (r->len + bytes) - max_cap;
+        excess = ((excess + fb - 1u) / fb) * fb;
+        if (excess >= r->len) {
+            r->len = 0u;
+            r->head = 0u;
+        } else {
+            r->len -= excess;
+        }
+        r->total_ring_drops++;
+    }
+
+    uint32_t new_head = (r->head + ALT_RING_CAP_BYTES - bytes) % ALT_RING_CAP_BYTES;
+    uint32_t first = ALT_RING_CAP_BYTES - new_head;
+    if (first > bytes) first = bytes;
+    if (pcm) {
+        memcpy(r->buf + new_head, pcm, first);
+        if (bytes > first) {
+            memcpy(r->buf, pcm + first, bytes - first);
+        }
+    } else {
+        memset(r->buf + new_head, 0, first);
+        if (bytes > first) {
+            memset(r->buf, 0, bytes - first);
+        }
+    }
+    r->head = new_head;
+    r->len += bytes;
+}
+
 /* Retain only the most recent <= keep_bytes (frame-aligned) while IDLE */
 static inline void alt_ring_trim_idle_preroll(alt_pcm_ring_t *r) {
     if (!r) return;
