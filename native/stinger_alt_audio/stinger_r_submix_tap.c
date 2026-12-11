@@ -169,8 +169,12 @@ typedef struct audio_hw_device {
                                   audio_config_t *config, struct audio_stream_in **stream_in,
                                   uint32_t flags, const char *address, int source); /* 0x74 */
     void     (*close_input_stream)(struct audio_hw_device *dev, struct audio_stream_in *in); /* 0x78 */
-    int      (*dump)(const struct audio_hw_device *dev, int fd);               /* 0x7c */
-    void    *pad_v3[16];
+    int      (*get_microphones)(const struct audio_hw_device *dev,
+                                void *mic_array, size_t *mic_count);           /* 0x7c */
+    int      (*dump)(const struct audio_hw_device *dev, int fd);               /* 0x80 */
+    int      (*set_master_mute)(struct audio_hw_device *dev, int mute);        /* 0x84 */
+    int      (*get_master_mute)(const struct audio_hw_device *dev, int *mute); /* 0x88 */
+    void    *pad_v3[13];
 } audio_hw_device_t;
 
 _Static_assert(sizeof(hw_module_t) == 128, "hw_module_t size");
@@ -180,6 +184,10 @@ _Static_assert(offsetof(audio_hw_device_t, open_output_stream) == 0x6c, "open_ou
 _Static_assert(offsetof(audio_hw_device_t, close_output_stream) == 0x70, "close_output_stream");
 _Static_assert(offsetof(audio_hw_device_t, open_input_stream) == 0x74, "open_input_stream");
 _Static_assert(offsetof(audio_hw_device_t, close_input_stream) == 0x78, "close_input_stream");
+_Static_assert(offsetof(audio_hw_device_t, get_microphones) == 0x7c, "get_microphones");
+_Static_assert(offsetof(audio_hw_device_t, dump) == 0x80, "dump");
+_Static_assert(offsetof(audio_hw_device_t, set_master_mute) == 0x84, "set_master_mute");
+_Static_assert(offsetof(audio_hw_device_t, get_master_mute) == 0x88, "get_master_mute");
 _Static_assert(offsetof(audio_stream_out_t, write) == 0x40, "out.write");
 _Static_assert(offsetof(audio_stream_out_t, get_presentation_position) == 0x60, "out.get_pres_pos");
 _Static_assert(offsetof(audio_stream_in_t, read) == 0x3c, "in.read");
@@ -670,8 +678,29 @@ static void adev_close_input_stream(struct audio_hw_device *dev, struct audio_st
     free(in);
 }
 
+static int adev_get_microphones(const struct audio_hw_device *dev, void *mic_array, size_t *mic_count) {
+    (void)dev;
+    (void)mic_array;
+    if (mic_count) *mic_count = 0;
+    return -ENOSYS;
+}
+
 static int adev_dump(const struct audio_hw_device *dev, int fd) {
-    (void)dev; (void)fd; return 0;
+    (void)dev;
+    if (fd >= 0) {
+        static const char msg[] = "StingerRSubmixTap HAL v2.0 (active @stinger_nav_alt)\n";
+        ssize_t ignored = write(fd, msg, sizeof(msg) - 1u);
+        (void)ignored;
+    }
+    return 0;
+}
+
+static int adev_set_master_mute(struct audio_hw_device *dev, int mute) {
+    (void)dev; (void)mute; return -ENOSYS;
+}
+
+static int adev_get_master_mute(const struct audio_hw_device *dev, int *mute) {
+    (void)dev; (void)mute; return -ENOSYS;
 }
 
 static int adev_close(struct hw_device_t *device) {
@@ -706,7 +735,10 @@ static int submix_module_open(const struct hw_module_t *module, const char *id,
     hdev->dev.close_output_stream   = adev_close_output_stream;
     hdev->dev.open_input_stream     = adev_open_input_stream;
     hdev->dev.close_input_stream    = adev_close_input_stream;
+    hdev->dev.get_microphones       = adev_get_microphones;
     hdev->dev.dump                  = adev_dump;
+    hdev->dev.set_master_mute       = adev_set_master_mute;
+    hdev->dev.get_master_mute       = adev_get_master_mute;
 
     *device = &hdev->dev.common;
     ALOGI("StingerRSubmixTap HAL v2.0 opened (direct @%s output tap)", STINGER_ALT_SOCKET_NAME);

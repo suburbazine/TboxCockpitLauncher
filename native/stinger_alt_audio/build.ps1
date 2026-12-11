@@ -91,6 +91,15 @@ if ($LASTEXITCODE -ne 0) { throw "d8 dex packaging failed" }
 $dexOut = Join-Path $outDir "stinger_nav_capture.dex"
 Copy-Item -Force (Join-Path $dexTmpDir "classes.dex") $dexOut
 
+Write-Host "[4b/5] Compiling & running host Java unit tests (TestVoiceGuardState)..."
+$testClassesDir = Join-Path $outDir "test_classes"
+New-Item -ItemType Directory -Force -Path $testClassesDir | Out-Null
+Get-ChildItem $testClassesDir -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force
+& $javac -source 11 -target 11 -classpath "$classesDir;$androidJar" -d $testClassesDir (Join-Path $dir "TestVoiceGuardState.java")
+if ($LASTEXITCODE -ne 0) { throw "TestVoiceGuardState compile failed" }
+& $java -cp "$testClassesDir;$classesDir" com.xtremission.stinger.navaudio.TestVoiceGuardState
+if ($LASTEXITCODE -ne 0) { throw "TestVoiceGuardState failed" }
+
 Write-Host "[5/5] Staging pure-LF shell/init scripts & verifying ELF headers..."
 foreach ($name in @("sd-reverse-wrapper.sh", "stinger_alt_audio_bind.sh", "stinger_alt_audio.rc", "r_submix_audio_policy_configuration.xml")) {
     $src = Join-Path $dir $name

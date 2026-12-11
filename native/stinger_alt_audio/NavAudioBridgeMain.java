@@ -5,6 +5,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioRecordingConfiguration;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Looper;
@@ -64,9 +65,63 @@ public final class NavAudioBridgeMain {
     private static final int CHANNELS        = 2;
     private static final int FRAME_BYTES     = 1920; // 10 ms @ 48kHz stereo 16-bit
 
+    /* Self-healing guard against SudingMediaFocusControl leaving suding.rplay.audio stuck at 3 (Voice) */
+    private static final String PROP_RPLAY_AUDIO      = "suding.rplay.audio";
+    private static final String PROP_MIC_PKG          = "sys.mpu.mic.pkg";
+    private static final String PROP_VOICE_GUARD      = "persist.stinger.voice_guard";
+    private static final String PROP_VOICE_GUARD_MS   = "persist.stinger.voice_guard_ms";
+    private static final long VOICE_GUARD_DEFAULT_MS  = 3500L;
+    private static final long VOICE_GUARD_COOLDOWN_MS = 5000L;
+    private static final long VOICE_GUARD_SETTLE_MS   = 350L;
+
+    static final class VoiceGuardState {
+        long stuckSinceMs = 0L;
+        long lastRecoverMs = 0L;
+
+        /**
+         * Returns true when suding.rplay.audio has remained pinned at "3" (24 kHz Voice/Speech)
+         * for at least [holdoffMs] while Android is in MODE_NORMAL with zero active mic recorders
+         * and no active sys.mpu.mic.pkg owner (and outside recovery cooldown).
+         */
+        boolean shouldRecover(
+                String rplayAudio,
+                int audioMode,
+                int activeRecorderCount,
+                String micPkg,
+                long nowMs,
+                long holdoffMs,
+                long cooldownMs) {
+            if (!"3".equals(rplayAudio == null ? "" : rplayAudio.trim())) {
+                stuckSinceMs = 0L;
+                return false;
+            }
+            boolean voiceLegitActive = (audioMode != AudioManager.MODE_NORMAL)
+                    || (activeRecorderCount > 0)
+                    || (micPkg != null && !micPkg.trim().isEmpty());
+            if (voiceLegitActive) {
+                stuckSinceMs = 0L;
+                return false;
+            }
+            if (lastRecoverMs > 0L && (nowMs - lastRecoverMs) < cooldownMs) {
+                return false;
+            }
+            if (stuckSinceMs == 0L) {
+                stuckSinceMs = nowMs;
+                return false;
+            }
+            if ((nowMs - stuckSinceMs) >= holdoffMs) {
+                stuckSinceMs = 0L;
+                lastRecoverMs = nowMs;
+                return true;
+            }
+            return false;
+        }
+    }
+
     private static volatile boolean sRunning = true;
 
     private static AudioManager sAudioManager;
+    private static final VoiceGuardState sVoiceGuard = new VoiceGuardState();
     private static Object sActivePolicy;
     private static AudioRecord sActiveRecord;
     private static LocalSocket sSocket;
@@ -117,11 +172,16 @@ public final class NavAudioBridgeMain {
         byte[] pcmBuf = new byte[FRAME_BYTES];
         byte[] pktBuf = new byte[16 + FRAME_BYTES];
         long lastPropPollMs = 0L;
+        long lastVoiceGuardPollMs = 0L;
         long lastConnectAttemptMs = 0L;
         long lastHeartbeatMs = 0L;
 
         while (sRunning) {
             long now = System.currentTimeMillis();
+            if (now - lastVoiceGuardPollMs >= 500L) {
+                lastVoiceGuardPollMs = now;
+                pollVoiceStuckGuard(now);
+            }
             if (now - lastPropPollMs >= 1000L || registeredMode == MODE_DISABLED) {
                 lastPropPollMs = now;
                 int desiredMode = readDesiredMode();
@@ -463,6 +523,62 @@ public final class NavAudioBridgeMain {
         return out;
     }
 
+    private static void pollVoiceStuckGuard(long nowMs) {
+        if (sAudioManager == null) return;
+        if ("0".equals(getSysProp(PROP_VOICE_GUARD, "1").trim())) {
+            sVoiceGuard.stuckSinceMs = 0L;
+            return;
+        }
+        String rplay = getSysProp(PROP_RPLAY_AUDIO, "").trim();
+        int mode = AudioManager.MODE_NORMAL;
+        int activeRecs = 0;
+        try {
+            mode = sAudioManager.getMode();
+            List<AudioRecordingConfiguration> recs = sAudioManager.getActiveRecordingConfigurations();
+            if (recs != null) activeRecs = recs.size();
+        } catch (Throwable t) {
+            Log.w(TAG, "VoiceGuard AudioManager query failed: " + t.getMessage());
+            return;
+        }
+        String micPkg = getSysProp(PROP_MIC_PKG, "").trim();
+        long holdoffMs = readLongProp(PROP_VOICE_GUARD_MS, VOICE_GUARD_DEFAULT_MS, 1000L, 30000L);
+
+        if (sVoiceGuard.shouldRecover(rplay, mode, activeRecs, micPkg, nowMs, holdoffMs, VOICE_GUARD_COOLDOWN_MS)) {
+            Log.w(TAG, "VoiceGuard: suding.rplay.audio stuck at 3 with no active recorder/call for >="
+                    + holdoffMs + " ms; bouncing 0 -> 1 to restore 48 kHz Media");
+            if (!setSysProp(PROP_RPLAY_AUDIO, "0")) {
+                Log.e(TAG, "VoiceGuard: failed to set suding.rplay.audio=0");
+                return;
+            }
+            sleepQuiet(VOICE_GUARD_SETTLE_MS);
+            // Re-check that no new call/voice recording started during settle window
+            try {
+                int postMode = sAudioManager.getMode();
+                List<AudioRecordingConfiguration> postRecs = sAudioManager.getActiveRecordingConfigurations();
+                boolean stillIdle = (postMode == AudioManager.MODE_NORMAL)
+                        && (postRecs == null || postRecs.isEmpty())
+                        && getSysProp(PROP_MIC_PKG, "").trim().isEmpty();
+                if (stillIdle && "0".equals(getSysProp(PROP_RPLAY_AUDIO, "").trim())) {
+                    setSysProp(PROP_RPLAY_AUDIO, "1");
+                    Log.i(TAG, "VoiceGuard: restored suding.rplay.audio=1 (48 kHz Media)");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "VoiceGuard post-settle check failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private static long readLongProp(String key, long defVal, long minVal, long maxVal) {
+        try {
+            long v = Long.parseLong(getSysProp(key, String.valueOf(defVal)).trim());
+            if (v < minVal) return minVal;
+            if (v > maxVal) return maxVal;
+            return v;
+        } catch (NumberFormatException e) {
+            return defVal;
+        }
+    }
+
     private static String getSysProp(String key, String defVal) {
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
@@ -471,6 +587,18 @@ public final class NavAudioBridgeMain {
             return (val == null || val.isEmpty()) ? defVal : val;
         } catch (Throwable t) {
             return defVal;
+        }
+    }
+
+    private static boolean setSysProp(String key, String val) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method set = sp.getMethod("set", String.class, String.class);
+            set.invoke(null, key, val);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "SystemProperties.set(" + key + ") failed: " + t.getMessage());
+            return false;
         }
     }
 
