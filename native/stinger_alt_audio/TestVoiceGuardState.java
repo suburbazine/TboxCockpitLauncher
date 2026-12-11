@@ -49,6 +49,32 @@ public final class TestVoiceGuardState {
         check(!g.shouldRecover("3", MODE_NORMAL, 0, "", 49000L, HOLDOFF, COOLDOWN), "re-arms after cooldown");
         check(g.shouldRecover("3", MODE_NORMAL, 0, "", 52500L, HOLDOFF, COOLDOWN), "recovers again after holdoff");
 
-        System.out.println("PASS: all 7 VoiceGuardState unit tests passed!");
+        // 8. sanitizeRawAudioWriter purges leaked com.google.android.tts alone or alongside OpenRadar
+        check("".equals(NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter("4784@com.google.android.tts", false)),
+                "single leaked tts entry cleared");
+        check("25424@com.openradar.app".equals(NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter(
+                "4784@com.google.android.tts&25424@com.openradar.app", false)),
+                "leaked tts stripped while preserving OpenRadar");
+        check("4466@com.spotify.music&25424@com.openradar.app".equals(
+                NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter(
+                        "4466@com.spotify.music&4784@com.google.android.tts&25424@com.openradar.app", false)),
+                "middle leaked tts stripped while preserving neighbors");
+
+        // 9. sanitizeRawAudioWriter does NOT strip during legitimate active voice/recording session
+        check("4784@com.google.android.tts&999@com.google.android.googlequicksearchbox".equals(
+                NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter(
+                        "4784@com.google.android.tts&999@com.google.android.googlequicksearchbox", true)),
+                "voice entries preserved when voiceLegitActive=true");
+
+        // 10. sanitizeRawAudioWriter preserves non-voice entries untouched
+        check("25424@com.openradar.app".equals(
+                NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter("25424@com.openradar.app", false)),
+                "non-voice entry preserved");
+        check("".equals(NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter("", false)),
+                "empty string stays empty");
+        check("".equals(NavAudioBridgeMain.VoiceGuardState.sanitizeRawAudioWriter(null, false)),
+                "null becomes empty");
+
+        System.out.println("PASS: all 10 VoiceGuardState unit tests passed!");
     }
 }

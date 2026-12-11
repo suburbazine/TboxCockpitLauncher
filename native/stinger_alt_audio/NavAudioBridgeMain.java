@@ -75,8 +75,55 @@ public final class NavAudioBridgeMain {
     private static final long VOICE_GUARD_SETTLE_MS   = 350L;
 
     static final class VoiceGuardState {
+        private static final String[] SUDING_VOICE_PACKAGES = {
+                "com.google.android.tts",
+                "com.google.android.googlequicksearchbox",
+                "com.google.android.inputmethod.latin",
+                "com.aispeech.lyra.daemon",
+                "com.atoto.speechtotext",
+                "com.lindong.android.speech.program",
+                "syntax.org.il.suzukitalk",
+        };
+
         long stuckSinceMs = 0L;
         long lastRecoverMs = 0L;
+
+        static boolean isVoiceLegitActive(int audioMode, int activeRecorderCount, String micPkg) {
+            return (audioMode != AudioManager.MODE_NORMAL)
+                    || (activeRecorderCount > 0)
+                    || (micPkg != null && !micPkg.trim().isEmpty());
+        }
+
+        private static boolean isSudingVoicePackage(String entry) {
+            if (entry == null || entry.isEmpty()) return false;
+            int at = entry.lastIndexOf('@');
+            String pkg = (at >= 0 && at + 1 < entry.length()) ? entry.substring(at + 1).trim() : entry.trim();
+            for (String voicePkg : SUDING_VOICE_PACKAGES) {
+                if (voicePkg.equals(pkg)) return true;
+            }
+            return false;
+        }
+
+        /**
+         * Strips leaked Suding "voice" packages (such as com.google.android.tts left behind by
+         * DesonAudioTrack) from AudioManager's rawAudioWriter string whenever no real call or
+         * microphone recording is active. Without this, SudingMediaFocusControl.isVoicePackage()
+         * slams suding.rplay.audio=3 (24 kHz Voice) on every subsequent app AudioTrack write.
+         */
+        static String sanitizeRawAudioWriter(String rawWriter, boolean voiceLegitActive) {
+            if (rawWriter == null || rawWriter.isEmpty()) return "";
+            if (voiceLegitActive) return rawWriter;
+            String[] parts = rawWriter.split("&");
+            StringBuilder sb = new StringBuilder(rawWriter.length());
+            for (String part : parts) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty()) continue;
+                if (isSudingVoicePackage(trimmed)) continue;
+                if (sb.length() > 0) sb.append('&');
+                sb.append(trimmed);
+            }
+            return sb.toString();
+        }
 
         /**
          * Returns true when suding.rplay.audio has remained pinned at "3" (24 kHz Voice/Speech)
@@ -95,10 +142,7 @@ public final class NavAudioBridgeMain {
                 stuckSinceMs = 0L;
                 return false;
             }
-            boolean voiceLegitActive = (audioMode != AudioManager.MODE_NORMAL)
-                    || (activeRecorderCount > 0)
-                    || (micPkg != null && !micPkg.trim().isEmpty());
-            if (voiceLegitActive) {
+            if (isVoiceLegitActive(audioMode, activeRecorderCount, micPkg)) {
                 stuckSinceMs = 0L;
                 return false;
             }
@@ -121,6 +165,9 @@ public final class NavAudioBridgeMain {
     private static volatile boolean sRunning = true;
 
     private static AudioManager sAudioManager;
+    private static Method sGetRawAudioWriterMethod;
+    private static Method sSetRawAudioWriterMethod;
+    private static boolean sRawAudioWriterLookupDone = false;
     private static final VoiceGuardState sVoiceGuard = new VoiceGuardState();
     private static Object sActivePolicy;
     private static AudioRecord sActiveRecord;
@@ -178,7 +225,7 @@ public final class NavAudioBridgeMain {
 
         while (sRunning) {
             long now = System.currentTimeMillis();
-            if (now - lastVoiceGuardPollMs >= 500L) {
+            if (now - lastVoiceGuardPollMs >= 250L) {
                 lastVoiceGuardPollMs = now;
                 pollVoiceStuckGuard(now);
             }
@@ -221,7 +268,7 @@ public final class NavAudioBridgeMain {
             // to @stinger_nav_alt without ever calling AudioRecord.startRecording()
             // (so RecordingActivityMonitor / SudingMediaFocusControl never hijacks Voice channel).
             if (registeredNoRec != 0 || sActiveRecord == null) {
-                sleepQuiet(500L);
+                sleepQuiet(250L);
                 continue;
             }
 
@@ -541,6 +588,24 @@ public final class NavAudioBridgeMain {
             return;
         }
         String micPkg = getSysProp(PROP_MIC_PKG, "").trim();
+        boolean voiceLegitActive = VoiceGuardState.isVoiceLegitActive(mode, activeRecs, micPkg);
+
+        // Proactively purge leaked voice/TTS entries (e.g. "4784@com.google.android.tts") from
+        // AudioManager.rawAudioWriter so SudingMediaFocusControl never misclassifies normal app
+        // AudioTrack writes as a Voice session and slams suding.rplay.audio=3.
+        if (!voiceLegitActive) {
+            String rawWriter = getRawAudioWriter();
+            if (rawWriter != null && !rawWriter.isEmpty()) {
+                String sanitized = VoiceGuardState.sanitizeRawAudioWriter(rawWriter, false);
+                if (!rawWriter.equals(sanitized)) {
+                    if (setRawAudioWriter(sanitized)) {
+                        Log.w(TAG, "VoiceGuard: purged stale voice entry from rawAudioWriter: \""
+                                + rawWriter + "\" -> \"" + sanitized + "\"");
+                    }
+                }
+            }
+        }
+
         long holdoffMs = readLongProp(PROP_VOICE_GUARD_MS, VOICE_GUARD_DEFAULT_MS, 1000L, 30000L);
 
         if (sVoiceGuard.shouldRecover(rplay, mode, activeRecs, micPkg, nowMs, holdoffMs, VOICE_GUARD_COOLDOWN_MS)) {
@@ -565,6 +630,43 @@ public final class NavAudioBridgeMain {
             } catch (Throwable t) {
                 Log.w(TAG, "VoiceGuard post-settle check failed: " + t.getMessage());
             }
+        }
+    }
+
+    private static void ensureRawAudioWriterMethods() {
+        if (sRawAudioWriterLookupDone || sAudioManager == null) return;
+        sRawAudioWriterLookupDone = true;
+        try {
+            sGetRawAudioWriterMethod = AudioManager.class.getMethod("getRawAudioWriter");
+            sSetRawAudioWriterMethod = AudioManager.class.getMethod("setRawAudioWriter", String.class);
+        } catch (Throwable t) {
+            Log.i(TAG, "AudioManager.get/setRawAudioWriter unavailable on this ROM: " + t.getMessage());
+            sGetRawAudioWriterMethod = null;
+            sSetRawAudioWriterMethod = null;
+        }
+    }
+
+    private static String getRawAudioWriter() {
+        ensureRawAudioWriterMethods();
+        if (sGetRawAudioWriterMethod == null || sAudioManager == null) return null;
+        try {
+            Object v = sGetRawAudioWriterMethod.invoke(sAudioManager);
+            return v != null ? v.toString() : "";
+        } catch (Throwable t) {
+            Log.w(TAG, "VoiceGuard getRawAudioWriter failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean setRawAudioWriter(String value) {
+        ensureRawAudioWriterMethods();
+        if (sSetRawAudioWriterMethod == null || sAudioManager == null) return false;
+        try {
+            sSetRawAudioWriterMethod.invoke(sAudioManager, value == null ? "" : value);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "VoiceGuard setRawAudioWriter failed: " + t.getMessage());
+            return false;
         }
     }
 
