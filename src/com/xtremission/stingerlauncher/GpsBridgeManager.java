@@ -579,6 +579,12 @@ public final class GpsBridgeManager {
         Bundle extras = new Bundle();
         extras.putInt("satellites", d.satellites);
         extras.putFloat("pdop", (float) d.pdop);
+        if (Double.isFinite(d.gX) && Double.isFinite(d.gY) && Double.isFinite(d.gZ)) {
+            extras.putFloat("racebox_gx", (float) d.gX);
+            extras.putFloat("racebox_gy", (float) d.gY);
+            extras.putFloat("racebox_gz", (float) d.gZ);
+            extras.putBoolean("racebox_imu", true);
+        }
         loc.setExtras(extras);
         return loc;
     }
