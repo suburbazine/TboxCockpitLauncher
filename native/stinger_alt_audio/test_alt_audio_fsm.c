@@ -445,6 +445,24 @@ static void test_push_errors_auto_reset_wedged_handle(void) {
     assert(f.state == ALT_STATE_ACTIVE && m.start_calls == 2);
 }
 
+static void test_single_owner_streamtype_101_arbitration(void) {
+    /* In LIVE mode, native CarPlay type=3 (SudingMediaFocusControl Navi) must ALWAYS be suppressed */
+    assert(alt_should_suppress_native_alt(ALT_MODE_LIVE, ALT_STATE_IDLE) == 1);
+    assert(alt_should_suppress_native_alt(ALT_MODE_LIVE, ALT_STATE_ACTIVE) == 1);
+
+    /* Even if user just toggled LIVE -> DRYRUN/DISABLED while shim stream is still closing, keep suppressing */
+    assert(alt_should_suppress_native_alt(ALT_MODE_DRYRUN, ALT_STATE_ACTIVE) == 1);
+    assert(alt_should_suppress_native_alt(ALT_MODE_DISABLED, ALT_STATE_ACTIVE) == 1);
+
+    /* Only pass native type=3 through when shim is inactive AND not in LIVE mode */
+    assert(alt_should_suppress_native_alt(ALT_MODE_DRYRUN, ALT_STATE_IDLE) == 0);
+    assert(alt_should_suppress_native_alt(ALT_MODE_DISABLED, ALT_STATE_IDLE) == 0);
+
+    /* Shim open must be refused whenever a native type=3 handle is still live */
+    assert(alt_can_open_shim_alt(1) == 0);
+    assert(alt_can_open_shim_alt(0) == 1);
+}
+
 int main(void) {
     test_proto_roundtrip_and_validation();
     test_silence_stays_idle();
@@ -456,6 +474,7 @@ int main(void) {
     test_ring_partial_and_burst_latency_cap();
     test_paced_open_caps_prime_burst_and_preserves_waking_frame();
     test_push_errors_auto_reset_wedged_handle();
-    printf("ALL 10 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
+    test_single_owner_streamtype_101_arbitration();
+    printf("ALL 11 STINGER ALT_AUDIO C UNIT TESTS PASSED!\n");
     return 0;
 }

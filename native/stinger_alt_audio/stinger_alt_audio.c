@@ -86,6 +86,13 @@ static uint64_t       g_last_close_ms       = 0;
 static uint64_t       g_last_push_err_log_ms = 0;
 static uint64_t       g_stat_cooldown_waits = 0;
 
+/* Single-owner streamType=101 (CARPLAY_AUDIO_TYPE_ALT) arbitration state (guarded by g_ctrl_mu) */
+static uint64_t       g_dummy_native_alt_buf[32];
+#define NATIVE_ALT_DUMMY_HANDLE ((void *)g_dummy_native_alt_buf)
+static void          *g_native_alt_real_handle = NULL;
+static uint64_t       g_stat_native_alt_suppressed = 0;
+static uint64_t       g_stat_shim_alt_deferred = 0;
+
 /* Decoupled jitter ring buffer (guarded strictly by g_ring_mu) */
 static alt_pcm_ring_t g_ring;
 static int            g_ring_flush_req   = 0;
@@ -133,7 +140,10 @@ static void resolve_symbols_locked(void) {
     if (!real_audio_start_ext)  real_audio_start_ext  = (fn_audio_start_ext_t)dlsym(RTLD_NEXT, "carplay_reverse_audio_start_ext");
     if (!real_audio_stop)       real_audio_stop       = (fn_audio_stop_t)dlsym(RTLD_NEXT, "carplay_reverse_audio_stop");
     if (!real_audio_stop_ext)   real_audio_stop_ext   = (fn_audio_stop_ext_t)dlsym(RTLD_NEXT, "carplay_reverse_audio_stop_ext");
-    if (!real_audio_push_frame) real_audio_push_frame = (fn_audio_push_frame_t)dlsym(RTLD_NEXT, "carplay_reverse_audio_push_frame");
+    if (!__atomic_load_n(&real_audio_push_frame, __ATOMIC_ACQUIRE)) {
+        fn_audio_push_frame_t fn = (fn_audio_push_frame_t)dlsym(RTLD_NEXT, "carplay_reverse_audio_push_frame");
+        __atomic_store_n(&real_audio_push_frame, fn, __ATOMIC_RELEASE);
+    }
     if (!real_alt_duck)         real_alt_duck         = (fn_alt_duck_t)dlsym(RTLD_NEXT, "carplay_reverse_alt_audio_duck");
     if (!real_alt_unduck)       real_alt_unduck       = (fn_alt_unduck_t)dlsym(RTLD_NEXT, "carplay_reverse_alt_audio_unduck");
 }
@@ -166,7 +176,10 @@ static void write_status_locked(void) {
             "error_resets=%llu\n"
             "cooldown_waits=%llu\n"
             "ducks=%llu\n"
-            "unducks=%llu\n",
+            "unducks=%llu\n"
+            "native_alt_active=%d\n"
+            "native_alt_suppressed=%llu\n"
+            "shim_alt_deferred=%llu\n",
             (int)g_worker_pid,
             g_fsm.cfg.mode,
             g_fsm.cfg.duck_enabled,
@@ -191,7 +204,10 @@ static void write_status_locked(void) {
             (unsigned long long)g_fsm.total_error_resets,
             (unsigned long long)g_stat_cooldown_waits,
             (unsigned long long)g_fsm.total_ducks,
-            (unsigned long long)g_fsm.total_unducks);
+            (unsigned long long)g_fsm.total_unducks,
+            (g_native_alt_real_handle != NULL) ? 1 : 0,
+            (unsigned long long)g_stat_native_alt_suppressed,
+            (unsigned long long)g_stat_shim_alt_deferred);
     fclose(fp);
     chmod(STATUS_FILE_PATH, 0644);
 }
@@ -224,6 +240,13 @@ static void refresh_runtime_cfg_locked(void) {
 static void *cb_start_alt(void *user_ctx, uint32_t sample_rate, uint16_t channels) {
     (void)user_ctx;
     resolve_symbols_locked();
+
+    if (!alt_can_open_shim_alt(g_native_alt_real_handle != NULL)) {
+        g_stat_shim_alt_deferred++;
+        ALOGW("Refusing StingerAltAudio open: native CarPlay AltAudio handle=%p is currently active",
+              g_native_alt_real_handle);
+        return NULL;
+    }
 
     void *ctx_cb = g_have_media_params ? g_cached_ctx_cb : NULL;
     int latency  = g_have_media_params ? g_cached_latency_ms : 32;
@@ -754,6 +777,7 @@ void carplay_reverse_server_stop(void *ctx) {
     pthread_mutex_lock(&g_ctrl_mu);
     resolve_symbols_locked();
     g_session_connected = 0;
+    g_native_alt_real_handle = NULL;
     if (g_worker_pid == getpid()) {
         alt_fsm_force_stop(&g_fsm);
         write_status_locked();
@@ -777,6 +801,19 @@ void *carplay_reverse_audio_start(
     pthread_mutex_lock(&g_ctrl_mu);
     ensure_worker_started_locked();
     resolve_symbols_locked();
+    refresh_runtime_cfg_locked();
+    if (audio_type == CARPLAY_AUDIO_TYPE_ALT &&
+        alt_should_suppress_native_alt(g_fsm.cfg.mode, g_fsm.state)) {
+        g_session_connected = 1;
+        g_stat_native_alt_suppressed++;
+        int cur_mode = g_fsm.cfg.mode;
+        int cur_state = g_fsm.state;
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+        ALOGI("Suppressed duplicate native carplay_reverse_audio_start(pid=%d type=3 rate=%d ch=%d; owned by StingerAltAudio mode=%d state=%d)",
+              (int)getpid(), sample_rate, channels, cur_mode, cur_state);
+        return NATIVE_ALT_DUMMY_HANDLE;
+    }
     fn_audio_start_t fn = real_audio_start;
     if (audio_type == CARPLAY_AUDIO_TYPE_MEDIA) {
         g_have_media_params = 1;
@@ -785,14 +822,21 @@ void *carplay_reverse_audio_start(
         g_cached_rate       = sample_rate;
         g_cached_bits       = bits_per_ch;
         g_cached_channels   = channels;
-        g_session_connected = 1;
-        write_status_locked();
     }
+    g_session_connected = 1;
+    write_status_locked();
     pthread_mutex_unlock(&g_ctrl_mu);
 
     ALOGI("Intercepted carplay_reverse_audio_start(pid=%d type=%d ctx=%p lat=%d rate=%d bits=%d ch=%d)",
           (int)getpid(), audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels);
-    return fn ? fn(audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels) : NULL;
+    void *h = fn ? fn(audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels) : NULL;
+    if (audio_type == CARPLAY_AUDIO_TYPE_ALT && h != NULL) {
+        pthread_mutex_lock(&g_ctrl_mu);
+        g_native_alt_real_handle = h;
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+    }
+    return h;
 }
 
 void *carplay_reverse_audio_start_ext(
@@ -802,6 +846,19 @@ void *carplay_reverse_audio_start_ext(
     pthread_mutex_lock(&g_ctrl_mu);
     ensure_worker_started_locked();
     resolve_symbols_locked();
+    refresh_runtime_cfg_locked();
+    if (audio_type == CARPLAY_AUDIO_TYPE_ALT &&
+        alt_should_suppress_native_alt(g_fsm.cfg.mode, g_fsm.state)) {
+        g_session_connected = 1;
+        g_stat_native_alt_suppressed++;
+        int cur_mode = g_fsm.cfg.mode;
+        int cur_state = g_fsm.state;
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+        ALOGI("Suppressed duplicate native carplay_reverse_audio_start_ext(pid=%d type=3 rate=%d ch=%d ext=%d; owned by StingerAltAudio mode=%d state=%d)",
+              (int)getpid(), sample_rate, channels, ext_flag, cur_mode, cur_state);
+        return NATIVE_ALT_DUMMY_HANDLE;
+    }
     fn_audio_start_ext_t fn = real_audio_start_ext;
     if (audio_type == CARPLAY_AUDIO_TYPE_MEDIA) {
         g_have_media_params = 1;
@@ -817,5 +874,72 @@ void *carplay_reverse_audio_start_ext(
 
     ALOGI("Intercepted carplay_reverse_audio_start_ext(pid=%d type=%d ctx=%p lat=%d rate=%d bits=%d ch=%d ext=%d)",
           (int)getpid(), audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels, ext_flag);
-    return fn ? fn(audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels, ext_flag) : NULL;
+    void *h = fn ? fn(audio_type, ctx_or_cb, latency_ms, sample_rate, bits_per_ch, channels, ext_flag) : NULL;
+    if (audio_type == CARPLAY_AUDIO_TYPE_ALT && h != NULL) {
+        pthread_mutex_lock(&g_ctrl_mu);
+        g_native_alt_real_handle = h;
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+    }
+    return h;
+}
+
+int carplay_reverse_audio_push_frame(void *handle, const void *pcm_data, int byte_len) {
+    if (handle == NATIVE_ALT_DUMMY_HANDLE) {
+        return 0;
+    }
+    fn_audio_push_frame_t fn = __atomic_load_n(&real_audio_push_frame, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        pthread_mutex_lock(&g_ctrl_mu);
+        resolve_symbols_locked();
+        fn = __atomic_load_n(&real_audio_push_frame, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&g_ctrl_mu);
+    }
+    return fn ? fn(handle, pcm_data, byte_len) : -1;
+}
+
+void carplay_reverse_audio_stop(void *handle) {
+    if (handle == NATIVE_ALT_DUMMY_HANDLE) {
+        ALOGI("Suppressed native carplay_reverse_audio_stop (dummy AltAudio handle)");
+        return;
+    }
+    pthread_mutex_lock(&g_ctrl_mu);
+    resolve_symbols_locked();
+    int was_native_alt = (handle != NULL && handle == g_native_alt_real_handle);
+    if (was_native_alt) {
+        g_native_alt_real_handle = NULL;
+    }
+    fn_audio_stop_t fn = real_audio_stop;
+    pthread_mutex_unlock(&g_ctrl_mu);
+
+    if (fn) fn(handle);
+    if (was_native_alt) {
+        pthread_mutex_lock(&g_ctrl_mu);
+        g_last_close_ms = mono_ms();
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+    }
+}
+
+void carplay_reverse_audio_stop_ext(void *handle, int flag) {
+    if (handle == NATIVE_ALT_DUMMY_HANDLE) {
+        ALOGI("Suppressed native carplay_reverse_audio_stop_ext(flag=%d; dummy AltAudio handle)", flag);
+        return;
+    }
+    pthread_mutex_lock(&g_ctrl_mu);
+    resolve_symbols_locked();
+    int was_native_alt = (handle != NULL && handle == g_native_alt_real_handle);
+    if (was_native_alt) {
+        g_native_alt_real_handle = NULL;
+    }
+    fn_audio_stop_ext_t fn = real_audio_stop_ext;
+    pthread_mutex_unlock(&g_ctrl_mu);
+
+    if (fn) fn(handle, flag);
+    if (was_native_alt) {
+        pthread_mutex_lock(&g_ctrl_mu);
+        g_last_close_ms = mono_ms();
+        write_status_locked();
+        pthread_mutex_unlock(&g_ctrl_mu);
+    }
 }

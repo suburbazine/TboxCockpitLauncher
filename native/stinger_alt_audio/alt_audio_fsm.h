@@ -97,6 +97,27 @@ static inline uint32_t alt_bytes_to_ms(uint32_t bytes, uint32_t rate_hz, uint16_
     return (ms == 0ull) ? 1u : (uint32_t)ms;
 }
 
+/*
+ * Single-owner streamType=101 (CarPlay AltAudio, audioType=3) arbitration guards.
+ *
+ * Kia Gen5 (CK19) and libSdBridge.so allow AT MOST ONE concurrent streamType=101
+ * session. When no Media is playing, SudingMediaFocusControl switches
+ * suding.rplay.audio=4 (Navigation) and sdCarplaySvc opens a native 48 kHz type=3
+ * stream carrying loopback silence (because NavAudioBridgeMain already rerouted
+ * USAGE_ASSISTANCE_NAVIGATION_GUIDANCE onto stinger_nav). Opening a second type=3
+ * stream from StingerAltAudio corrupts sdCarplaySvc's socket fd and triggers
+ * LIBUSB_ERROR_IO / Kia USB VBUS power-cycle reboots.
+ *
+ * Invariant: native type=3 and StingerAltAudio type=3 may NEVER be open together.
+ */
+static inline int alt_should_suppress_native_alt(int mode, int fsm_state) {
+    return (mode == ALT_MODE_LIVE || fsm_state == ALT_STATE_ACTIVE) ? 1 : 0;
+}
+
+static inline int alt_can_open_shim_alt(int native_alt_active) {
+    return native_alt_active ? 0 : 1;
+}
+
 static inline void alt_fsm_clear_preroll(alt_fsm_t *f) {
     f->preroll_head = 0u;
     f->preroll_count = 0u;
